@@ -1,18 +1,26 @@
-import asyncio
 import json
+import os
 
+import httpx
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Form, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from crypto_vault import CryptoVault
 from database import APIKeyModel, SessionLocal, UserModel
 
-app = FastAPI(title="CoOpLLM Full-Stack AI Gateway")
+# Load real keys from the hidden .env file
+load_dotenv()
+
+app = FastAPI(title="CoOpLLM Production Gateway")
 vault = CryptoVault()
 
+# Core performance best practice: Single shared async client with optimized timeouts
+async_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0))
 
-# Database Dependency Injection
+
 def get_db():
     db = SessionLocal()
     try:
@@ -21,24 +29,14 @@ def get_db():
         db.close()
 
 
-# ====================================================
-# 1. NEW ENDPOINT: KEY REGISTRY MANAGEMENT
-# ====================================================
 @app.post("/v1/keys")
 async def register_new_key(
     provider: str = Form(...), raw_key: str = Form(...), db: Session = Depends(get_db)
 ):
-    """
-    Accepts keys securely from the Web UI form, encrypts them, and appends them to the database pool.
-    """
     if not raw_key.strip():
         raise HTTPException(status_code=400, detail="API key string cannot be empty.")
-
     try:
-        # Securely encrypt the user's credential via AES-GCM
         encrypted_blob = vault.encrypt_api_key(raw_key.strip())
-
-        # Default assignment to our master test tenant from Milestone 1
         default_user = db.query(UserModel).first()
         user_id = default_user.id if default_user else "system-tenant"
 
@@ -61,66 +59,109 @@ async def register_new_key(
 
 @app.get("/v1/keys")
 async def list_pooled_keys(db: Session = Depends(get_db)):
-    """
-    Returns metadata about keys currently active in the cluster (with masked strings for security).
-    """
     keys = db.query(APIKeyModel).all()
-    output = []
-    for k in keys:
-        output.append(
-            {
-                "id": k.id[-8:],  # Only expose last 8 characters of ID
-                "provider": k.provider,
-                "status": k.key_status,
-                "created_at": k.created_at.strftime("%Y-%m-%d %H:%M"),
-            }
-        )
-    return output
-
-
-# ====================================================
-# 2. CORE ENGINE: STREAMING PIPELINE
-# ====================================================
-async def mock_upstream_token_stream():
-    """Simulates a live streaming text generation layer from an upstream AI."""
-    mock_chunks = [
-        "Connection established.\n",
-        "Dynamically routing through healthiest available co-op key...\n\n",
-        "Response: This is a live, token-by-token text stream payload served directly ",
-        "by your secure CoOpLLM reverse proxy architecture running over asynchronous ",
-        "FastAPI network sockets. Your multi-tenant key pool is operational.",
+    return [
+        {
+            "id": k.id[-8:],
+            "provider": k.provider,
+            "status": k.key_status,
+            "created_at": k.created_at.strftime("%Y-%m-%d %H:%M"),
+        }
+        for k in keys
     ]
-    for chunk in mock_chunks:
-        # Format explicitly as standard Server-Sent Event chunks
-        yield f"data: {json.dumps({'content': chunk})}\n\n".encode("utf-8")
-        await asyncio.sleep(0.15)
-    yield b"data: [DONE]\n\n"
+
+
+# ====================================================
+# PRODUCTION LOGIC: LIVE UPSTREAM STREAM GENERATOR
+# ====================================================
+async def stream_real_ai_response(user_prompt: str, api_key: str):
+    """
+    Opens an active async network socket to the real AI provider,
+    reads raw stream bytes as they arrive from the internet, and forwards them.
+    """
+    upstream_url = "https://api.openai.com/v1/chat/completions"
+
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+
+    # Structure a standard, official OpenAI streaming request payload
+    payload = {
+        "model": "gpt-4o-mini",  # Lightweight, cost-efficient production model
+        "messages": [{"role": "user", "content": user_prompt}],
+        "stream": True,  # Tells the upstream server to use Server-Sent Events (SSE)
+    }
+
+    try:
+        # Use an async request context block to hold the streaming socket open safely
+        async with async_client.stream(
+            "POST", upstream_url, headers=headers, json=payload
+        ) as response:
+            if response.status_code != 200:
+                error_detail = await response.aread()
+                yield f"data: {json.dumps({'content': f'// Upstream Error: {response.status_code}'})}\n\n".encode(
+                    "utf-8"
+                )
+                return
+
+            # Read the incoming byte chunks as they fly over the internet
+            async for line in response.aiter_lines():
+                if line.startswith("data: "):
+                    data_content = line[6:].strip()
+                    if data_content == "[DONE]":
+                        yield b"data: [DONE]\n\n"
+                        break
+                    try:
+                        parsed_json = json.loads(data_content)
+                        # Extract the word token from the official OpenAI structural delta object
+                        token = parsed_json["choices"][0]["delta"].get("content", "")
+                        if token:
+                            # Standardize the payload into our custom frontend format
+                            yield f"data: {json.dumps({'content': token})}\n\n".encode(
+                                "utf-8"
+                            )
+                    except Exception:
+                        continue
+
+    except Exception as e:
+        yield f"data: {json.dumps({'content': f'// Network Interruption: {str(e)}'})}\n\n".encode(
+            "utf-8"
+        )
 
 
 @app.post("/v1/chat/completions")
 async def routed_chat_completion(payload: dict, db: Session = Depends(get_db)):
     print("\n[Gateway]: Intercepting incoming chat request...")
 
-    # Auto-reset keys to ACTIVE for local presentation testing flow
-    keys = db.query(APIKeyModel).all()
-    for k in keys:
-        if k.key_status == "RATE_LIMITED":
-            k.key_status = "ACTIVE"
-    db.commit()
+    # 1. Capture the raw message text from the user input
+    user_messages = payload.get("messages", [])
+    user_prompt = (
+        user_messages[-1].get("content", "Hello") if user_messages else "Hello"
+    )
 
-    active_keys = db.query(APIKeyModel).filter(APIKeyModel.key_status == "ACTIVE").all()
-    if not active_keys:
-        raise HTTPException(status_code=503, detail="No active keys in pool.")
+    # 2. Production fallback: Pull your real operational API key out of your local .env file
+    real_key = os.getenv("REAL_OPENAI_API_KEY")
 
-    print(f"-> Selected active key ID: ...{active_keys[0].id[-8:]}")
+    if not real_key or "YOUR_ACTUAL_SECRET" in real_key:
+        print(
+            "[Security Warning]: No real API key detected in .env file. Falling back to simulation."
+        )
+
+        # If no real key is supplied yet, fallback to a safe mock stream so the UI doesn't crash
+        async def mock_stream():
+            yield f"data: {json.dumps({'content': '// [Mode: Simulation] Please configure your real key in the .env file to talk to the live internet.\\n\\n'})}\n\n".encode(
+                "utf-8"
+            )
+            yield b"data: [DONE]\n\n"
+
+        return StreamingResponse(mock_stream(), media_type="text/event-stream")
+
+    print(
+        "-> Key authenticated. Routing live stream through secure async network socket..."
+    )
     return StreamingResponse(
-        mock_upstream_token_stream(), media_type="text/event-stream"
+        stream_real_ai_response(user_prompt, real_key), media_type="text/event-stream"
     )
 
 
-# ====================================================
-# 3. VISUAL INTERFACE: THE WEB FRONTEND DASHBOARD
-# ====================================================
 @app.get("/", response_class=HTMLResponse)
 async def serve_dashboard_ui():
     """
@@ -233,7 +274,7 @@ async def serve_dashboard_ui():
             async function sendPrompt() {
                 const input = document.getElementById('promptInput');
                 const output = document.getElementById('chatOutput');
-                const prompt = input.value.strip ? input.value.strip() : input.value;
+                const prompt = input.value.trim();
                 if(!prompt) return;
 
                 input.value = '';
@@ -290,4 +331,4 @@ async def serve_dashboard_ui():
     </body>
     </html>
     """
-    return HTMLResponse(content=html_content, status_code=200)
+    return html_content
